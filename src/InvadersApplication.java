@@ -19,7 +19,9 @@ import java.util.Iterator;
  */
 public class InvadersApplication extends JFrame implements Runnable, KeyListener, MouseListener {
 	private static final int NUM_ALIENS = 15;
-	private static int PLAYER_SPEED = 7;  // made non-final so it can be upgraded
+	private static final int BASE_PLAYER_SPEED = 7;
+	private static final int ALIEN_INVASION_MARGIN = 20;
+	private int playerSpeed = BASE_PLAYER_SPEED;
 
 	// window dimensions detected at runtime so the game adapts to any screen size
 	// better than hardcoding 800x600 since it works on different monitors
@@ -46,6 +48,8 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 	// volatile ensures all threads see the most up-to-date value
 	// the game loop thread checks this to know when to exit
 	private volatile boolean running = true;
+	private volatile boolean isGameInProgress = false;
+	private volatile boolean isGameOver = false;
 
 	// keyboard state flags - true when key is currently held down
 	// we use flags instead of processing events directly because keyboard events fire once
@@ -58,7 +62,6 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 	private int money = 0;  // separate currency for upgrades
 	private static final int MONEY_PER_KILL = 1;  // configurable base rate
 	private int moneyPerKill = MONEY_PER_KILL;  // current rate after upgrades; increases with upgrades
-	private boolean isGameInProgress = false;  // false = menu, true = gameplay active
 	private int waveNum = 1;  // tracks current wave for difficulty scaling
 	private int waveStartFrame = 0;  // counts frames after wave starts; show "WAVE N!" for 100 frames
 
@@ -157,23 +160,38 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 	 * separating initialization into a method allows easy replay without object recreation
 	 */
 	private void startNewGame() {
-		// reset score and money for each new game
-		// note: moneyPerKill (upgrade multiplier) persists between games so upgrades carry over
-		// this creates long-term progression while keeping each game challenging
+		// Keep the loop out of the world while it is being rebuilt. Previously this was
+		// flipped to true before playerShip and the alien grid existed, so the game
+		// thread could start wave two from an empty array or collide with a null player.
+		isGameInProgress = false;
+
+		// A restart is a clean run, not a hidden carry-over of old upgrades or input.
 		score = 0;
 		money = 0;
-		waveNum = 1;  // start at wave 1
+		moneyPerKill = MONEY_PER_KILL;
+		playerSpeed = BASE_PLAYER_SPEED;
+		bulletDamage = 1;
+		piercingLevel = 0;
+		multiShotCount = 1;
+		shootingCooldownMs = 500;
+		maxPlayerHealth = 1;
+		lastShotTime = 0;
+		leftPressed = false;
+		rightPressed = false;
+		waveNum = 1;
 		waveStartFrame = 0;
+		currentGameFrame = 0;
+		lastCollisionFrame = -COLLISION_COOLDOWN_FRAMES;
 		currentPlayerHealth = maxPlayerHealth;
-		isGameInProgress = true;
+		currentBoss = null;
+		bossMaxHealth = 0;
+		isGameOver = false;
 
-		// create upgrade box here (not in constructor) because window size is only known after setVisible()
-		// position at middle-right of screen (not bottom) to avoid clipping
+		// Create the upgrade UI after the window has a usable content size.
 		int contentHeight = getContentPane().getHeight();
 		int contentWidth = getContentPane().getWidth();
 		upgradeBox = new UpgradeBox(contentWidth - 270, contentHeight / 2 - 100, 250, 200, UPGRADE_COST);
 
-		// create 15 aliens in a 3x5 grid formation (classic space invaders layout)
 		int alienIndex = 0;
 		int startX = 50;
 		int startY = 50;
@@ -187,18 +205,26 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 				}
 				aliens[alienIndex].setPosition(startX + (col * spacingX), startY + (row * spacingY));
 				aliens[alienIndex].setXSpeed(10);
-				aliens[alienIndex].health = waveNum;  // wave 1 = 1 health
+				aliens[alienIndex].health = 1;
 				aliens[alienIndex].isAlive = true;
+				aliens[alienIndex].isBoss = false;
 				alienIndex++;
 			}
 		}
 
-		// create the player spaceship
 		playerShip = new Spaceship(playerImage, windowWidth);
 		playerShip.setPosition(windowWidth / 2.0 - (playerShip.imageWidth / 2.0), contentHeight - 150);
-
-		// clear any leftover bullets from previous game
 		bullets.clear();
+
+		// Publish the fully initialized world to the game loop last.
+		isGameInProgress = true;
+	}
+
+	private void endGame() {
+		isGameInProgress = false;
+		isGameOver = true;
+		leftPressed = false;
+		rightPressed = false;
 	}
 
 	/**
@@ -393,9 +419,9 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 					// keyboard events fire once when pressed, but game logic needs continuous motion
 					// while the key is held down. keyboard listeners update flags, game loop reads them
 					if (leftPressed) {
-						playerShip.setXSpeed(-PLAYER_SPEED);
+						playerShip.setXSpeed(-playerSpeed);
 					} else if (rightPressed) {
-						playerShip.setXSpeed(PLAYER_SPEED);
+						playerShip.setXSpeed(playerSpeed);
 					} else {
 						playerShip.setXSpeed(0);
 					}
@@ -451,34 +477,43 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 					}
 				}
 
-				// collision detection with cooldown to prevent instant death
+				// Reaching the player line is a loss. This prevents aliens from
+				// descending below the ship and travelling off-screen forever.
+				boolean invadersReachedPlayer = false;
+				if (playerShip != null) {
+					for (Alien alien : aliens) {
+						if (alien != null && alien.isAlive &&
+								alien.y + alien.imageHeight >= playerShip.y - ALIEN_INVASION_MARGIN) {
+							invadersReachedPlayer = true;
+							break;
+						}
+					}
+				}
+				if (invadersReachedPlayer) {
+					endGame();
+				}
+
+				// Collision detection with cooldown to prevent instant death.
 				for (Alien alien : aliens) {
 					if (alien == null) continue;
-					if (alien.isAlive && checkCollision(playerShip, alien)) {
-						// only take damage if cooldown has elapsed
+					if (playerShip != null && alien.isAlive && checkCollision(playerShip, alien)) {
 						if (currentGameFrame - lastCollisionFrame >= COLLISION_COOLDOWN_FRAMES) {
 							currentPlayerHealth--;
 							lastCollisionFrame = currentGameFrame;
-							
 							if (currentPlayerHealth <= 0) {
-								isGameInProgress = false;
+								endGame();
 							}
 						}
 						break;
 					}
 				}
 
-				// wave progression: check if all aliens are dead
-				boolean allAliensDefeated = true;
+				// Wave progression only occurs after a complete initialized wave is cleared.
+				int livingAliens = 0;
 				for (Alien alien : aliens) {
-					// null check: skip uninitialized aliens (only count alive aliens in active game)
-					if (alien == null) continue;
-					if (alien.isAlive) {
-						allAliensDefeated = false;
-						break;
-					}
+					if (alien != null && alien.isAlive) livingAliens++;
 				}
-				if (allAliensDefeated) {
+				if (isGameInProgress && livingAliens == 0) {
 					startNewWave();
 				}
 			}
@@ -566,7 +601,7 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 								g.setColor(new Color(255, 255, 255, alpha));
 								g.drawString("WAVE " + waveNum, getWidth() / 2 - 140, getHeight() / 2);
 							}
-						} else if (score > 0) {
+						} else if (isGameOver) {
 							// draw game over screen (player has already played)
 							g.setColor(Color.WHITE);
 							g.setFont(new Font("Arial", Font.BOLD, 48));
@@ -773,17 +808,17 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 
 		/**
 		 * calculate current cost using scaling formula
-		 * cost increases each level: baseCost * (1 + level * 0.6)
-		 * level 1: cost = baseCost * 1.6
-		 * level 2: cost = baseCost * 2.2
-		 * level 3: cost = baseCost * 2.8
+		 * cost increases each level: baseCost * (1 + level * 0.5)
+		 * level 0: cost = baseCost
+		 * level 1: cost = baseCost * 1.5
+		 * level 2: cost = baseCost * 2.0
 		 * this scaling prevents infinite spamming while keeping early upgrades accessible
 		 */
 		int getCurrentCost() {
 			if (level >= maxLevel) {
 				return 999;  // show high cost when maxed
 			}
-			return (int)(baseCost * (1 + (level + 1) * 0.6));
+			return (int)Math.ceil(baseCost * (1 + level * 0.5));
 		}
 
 		/**
@@ -838,7 +873,7 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 			// diminishing: each level gives +1 money (not compounding)
 			upgrades.add(new Upgrade(
 				"MONEY",
-				cost,
+				15,
 				4,
 				(game) -> game.moneyPerKill += 1,
 				(level) -> "$" + (1 + level) + "→" + (2 + level) + "/kill"
@@ -849,7 +884,7 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 			// each level is slightly less improvement than the last (balance)
 			upgrades.add(new Upgrade(
 				"FIRE RATE",
-				cost,
+				10,
 				5,
 				(game) -> game.shootingCooldownMs = (int)(game.shootingCooldownMs * 0.87),  // reduce by 13% each level
 				(level) -> {
@@ -860,14 +895,14 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 			));
 			
 			// MULTISHOT UPGRADE: max level 2 (1→2→3 bullets)
-			// level 1: costs $50 for 2 bullets, level 2: costs $100 for 3 bullets
+			// It is expensive but now reachable in a normal early run.
 			upgrades.add(new Upgrade("MULTISHOT", 1, 2,
 				(game) -> game.multiShotCount = Math.min(3, game.multiShotCount + 1),
 				(level) -> (1 + level) + "→" + (2 + level) + " bullets") {
 				@Override
 				int getCurrentCost() {
 					if (level >= maxLevel) return 999;
-					return level == 0 ? 50 : 100;
+					return level == 0 ? 35 : 70;
 				}
 			});
 			
@@ -876,16 +911,16 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 			// speed at max (15) is double the base (7), meaningful but not broken
 			upgrades.add(new Upgrade(
 				"SPEED",
-				cost,
+				10,
 				4,
-				(game) -> InvadersApplication.PLAYER_SPEED = Math.min(15, InvadersApplication.PLAYER_SPEED + 2),
+				(game) -> game.playerSpeed = Math.min(15, game.playerSpeed + 2),
 				(level) -> (7 + level * 2) + "→" + (9 + level * 2) + " px/f"
 			));
 
 			// BULLET DAMAGE UPGRADE: max level 999 (unlimited scaling for late-game bosses)
 			upgrades.add(new Upgrade(
 				"DAMAGE",
-				cost,
+				12,
 				999,
 				(game) -> game.bulletDamage += 1,
 				(level) -> (1 + level) + "→" + (2 + level) + " dmg"
@@ -895,7 +930,7 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 			// level 1: 50% retention, level 2: 75%, level 3: 100% (full damage)
 			upgrades.add(new Upgrade(
 				"PIERCING",
-				50,  // expensive premium upgrade
+				30,
 				3,
 				(game) -> game.piercingLevel++,
 				(level) -> {
@@ -908,20 +943,27 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 			// MAX HEALTH UPGRADE: increases maximum health cap
 			upgrades.add(new Upgrade(
 				"MAX HEALTH",
-				10,
+				18,
 				9,  // start at 1, max at 10
-				(game) -> game.maxPlayerHealth++,
+				(game) -> {
+					game.maxPlayerHealth++;
+					game.currentPlayerHealth = Math.min(game.maxPlayerHealth, game.currentPlayerHealth + 1);
+				},
 				(level) -> (1 + level) + "→" + (2 + level) + " max"
 			));
 			
-			// HEAL UPGRADE: restores 3 health points
+			// HEAL UPGRADE: a cheap, predictable one-health recovery.
 			upgrades.add(new Upgrade(
 				"HEAL",
-				15,
+				10,
 				999,  // unlimited but expensive
-				(game) -> game.currentPlayerHealth = Math.min(game.maxPlayerHealth, game.currentPlayerHealth + 3),
-				(level) -> "+3 HP"
-			));
+				(game) -> game.currentPlayerHealth = Math.min(game.maxPlayerHealth, game.currentPlayerHealth + 1),
+				(level) -> "+1 HP") {
+				@Override
+				int getCurrentCost() {
+					return 10;
+				}
+			});
 		}
 
 		/**
