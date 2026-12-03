@@ -55,8 +55,8 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 	// keyboard state flags - true when key is currently held down
 	// we use flags instead of processing events directly because keyboard events fire once
 	// but game logic needs continuous motion while the key is held down
-	private boolean leftPressed = false;
-	private boolean rightPressed = false;
+	private volatile boolean leftPressed = false;
+	private volatile boolean rightPressed = false;
 
 	// input arrives on the swing EDT but the world (bullets, aliens, money) belongs to the
 	// game thread. listeners only leave requests here and the loop applies them, otherwise
@@ -367,7 +367,7 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 			} catch (Exception e) {
 				if (attempts == 4) {
 					System.err.println("Failed to create buffer strategy after 5 attempts: " + e.getMessage());
-					System.err.println("Falling back to standard rendering (may flicker)");
+					System.err.println("Rendering is unavailable, the window will stay blank");
 				}
 			}
 		}
@@ -646,9 +646,6 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 				} catch (Exception e) {
 					System.err.println("Render error: " + e.getMessage());
 				}
-			} else {
-				// fallback: if buffer strategy isn't ready yet, use repaint
-				repaint();
 			}
 
 			// maintain consistent frame rate: 50 fps = 20ms per frame
