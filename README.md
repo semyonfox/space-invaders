@@ -22,10 +22,11 @@ full space invaders game with wave progression, boss fights, and an upgrade econ
 
 ## running
 
+run from the repo root, because the game loads sprites from `./sprites`:
+
 ```bash
-cd src
-javac *.java
-java InvadersApplication
+javac -d out src/*.java
+java -cp out InvadersApplication
 ```
 
 ## architecture
@@ -41,5 +42,6 @@ java InvadersApplication
 - double buffering via BufferStrategy to eliminate flicker
 - keyboard state flags for smooth continuous movement (vs. event-based which fires once)
 - volatile boolean for thread-safe game loop termination
-- upgrade costs use scaling formula: `baseCost * (1 + level * 0.6)` to prevent spam while keeping early upgrades accessible
+- input listeners on the swing thread only queue requests (start, fire, upgrade click). the game thread applies them, so it owns every collection it iterates
+- upgrade costs use scaling formula: `baseCost * (1 + level * 0.5)` to prevent spam while keeping early upgrades accessible
 - Iterator pattern for safe bullet removal during collision iteration
