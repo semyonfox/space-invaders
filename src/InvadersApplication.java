@@ -7,6 +7,7 @@ import java.awt.event.MouseListener;
 import java.awt.image.BufferStrategy;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * space invaders game application
@@ -54,8 +55,15 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 	// keyboard state flags - true when key is currently held down
 	// we use flags instead of processing events directly because keyboard events fire once
 	// but game logic needs continuous motion while the key is held down
-	private boolean leftPressed = false;
-	private boolean rightPressed = false;
+	private volatile boolean leftPressed = false;
+	private volatile boolean rightPressed = false;
+
+	// input arrives on the swing EDT but the world (bullets, aliens, money) belongs to the
+	// game thread. listeners only leave requests here and the loop applies them, otherwise
+	// shooting mid-frame throws ConcurrentModificationException and kills the loop
+	private volatile boolean startRequested = false;
+	private volatile boolean fireRequested = false;
+	private final AtomicReference<Point> pendingClick = new AtomicReference<>();
 
 	// game tracking
 	private int score = 0;  // always +1 per kill (simple, never changes)
@@ -178,6 +186,8 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 		lastShotTime = 0;
 		leftPressed = false;
 		rightPressed = false;
+		fireRequested = false;
+		pendingClick.set(null);
 		waveNum = 1;
 		waveStartFrame = 0;
 		currentGameFrame = 0;
@@ -357,7 +367,7 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 			} catch (Exception e) {
 				if (attempts == 4) {
 					System.err.println("Failed to create buffer strategy after 5 attempts: " + e.getMessage());
-					System.err.println("Falling back to standard rendering (may flicker)");
+					System.err.println("Rendering is unavailable, the window will stay blank");
 				}
 			}
 		}
@@ -373,41 +383,44 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 		// - no frame time measurement or compensation for slow frames
 		// - consider: measure actual frame time, accumulate error, adjust next sleep accordingly
 		while (running) {
+			if (startRequested) {
+				startRequested = false;
+				startNewGame();
+			}
+
 			// gameplay logic only runs when game is active (not in menu)
 			if (isGameInProgress) {
 				waveStartFrame++;
 				currentGameFrame++;  // for collision cooldown tracking
-				// move all alive aliens and check if any hit the screen edge
-				boolean hitEdge = false;
+
+				Point click = pendingClick.getAndSet(null);
+				if (click != null && upgradeBox != null && upgradeBox.isClicked(click.x, click.y)) {
+					upgradeBox.handleClick(click.x, click.y, this);
+				}
+				if (fireRequested) {
+					fireRequested = false;
+					shootBullet(bulletImage);
+				}
+
+				// move every alive alien before checking edges so the grid stays in step.
+				// dead aliens stay frozen in place until wave reset
+				double leftOvershoot = 0;
+				double rightOvershoot = 0;
 				for (Alien alien : aliens) {
-					// only move aliens that are still alive; dead aliens stay frozen in place until wave reset
-					// null check: alien might not be initialized yet
 					if (alien != null && alien.isAlive) {
-						alien.move();  // calls alien.move() which overrides the base sprite2d version
-						// break as soon as we find one hitting the edge - all aliens move as a synchronized
-						// unit so we only need to check until we find one. checking the rest is redundant
-						if (alien.x < 0 || alien.x > windowWidth - alien.imageWidth) {
-							hitEdge = true;
-							break;
-						}
+						alien.move();
+						leftOvershoot = Math.max(leftOvershoot, -alien.x);
+						rightOvershoot = Math.max(rightOvershoot, alien.x + alien.imageWidth - windowWidth);
 					}
 				}
 
-				// if any alien hit an edge, reverse their direction and make them descend
-				// creates the classic space invaders descent effect
-				if (hitEdge) {
+				// if the grid hit an edge, pull the whole grid back by the overshoot (clamping
+				// only the edge aliens would squash the spacing) then reverse and descend
+				if (leftOvershoot > 0 || rightOvershoot > 0) {
+					double correction = leftOvershoot > 0 ? leftOvershoot : -rightOvershoot;
 					for (Alien alien : aliens) {
-						// null check: skip if not initialized
 						if (alien == null) continue;
-						// clamp position to bounds before reversing
-						// at high speeds an alien might overshoot the boundary by several pixels
-						// without clamping it would reverse while already past the edge causing
-						// visible drift where it jumps back into view
-						if (alien.x < 0) {
-							alien.x = 0;
-						} else if (alien.x > windowWidth - alien.imageWidth) {
-							alien.x = windowWidth - alien.imageWidth;
-						}
+						alien.x += correction;
 						alien.reverseDirection();
 					}
 				}
@@ -633,9 +646,6 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 				} catch (Exception e) {
 					System.err.println("Render error: " + e.getMessage());
 				}
-			} else {
-				// fallback: if buffer strategy isn't ready yet, use repaint
-				repaint();
 			}
 
 			// maintain consistent frame rate: 50 fps = 20ms per frame
@@ -657,60 +667,8 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 
 	@Override
 	public void paint(Graphics g) {
-		// handles manual repaints triggered by swing (window resize, etc.)
-		// main rendering happens in run() to avoid edt overload
-		if (strategy != null) {
-			try {
-				Graphics bg = strategy.getDrawGraphics();
-				if (bg != null) {
-					bg.setColor(Color.BLACK);
-					bg.fillRect(0, 0, getWidth(), getHeight());
-					for (Alien alien : aliens) {
-						// null check: only render initialized, alive aliens
-						if (alien != null && alien.isAlive) {
-							alien.paint(bg);
-						}
-					}
-					// draw player spaceship if initialized
-					if (playerShip != null) {
-						playerShip.paint(bg);
-					}
-
-					// draw all bullets
-					for (PlayerBullet b : bullets) {
-						b.paint(bg);
-					}
-					bg.dispose();
-				}
-				strategy.show();
-			} catch (Exception e) {
-				// fallback: draw directly if buffer strategy fails
-				g.setColor(Color.BLACK);
-				g.fillRect(0, 0, getWidth(), getHeight());
-				for (Alien alien : aliens) {
-					// null check: only render initialized, alive aliens
-					if (alien != null && alien.isAlive) {
-						alien.paint(g);
-					}
-				}
-				// draw player spaceship if initialized
-				if (playerShip != null) {
-					playerShip.paint(g);
-				}
-
-				// draw all bullets
-				for (PlayerBullet b : bullets) {
-					b.paint(g);
-				}
-			}
-		}
-	}
-
-	@Override
-	public void update(Graphics g) {
-		// override update() to skip swing's default screen clearing behavior
-		// we call paint() directly to control the entire rendering pipeline
-		paint(g);
+		// the game thread redraws every frame. drawing here too would read bullets and
+		// aliens from the EDT while the loop changes them
 	}
 
 	// keyboard event handlers - update the state flags that the game loop reads
@@ -720,7 +678,7 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 
 		// if game hasn't started, any key press starts it; this replaces the need for a "start" button
 		if (!isGameInProgress) {
-			startNewGame();
+			startRequested = true;
 			return;
 		}
 
@@ -730,8 +688,8 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 		} else if (code == KeyEvent.VK_RIGHT || code == KeyEvent.VK_D) {
 			rightPressed = true;
 		} else if (code == KeyEvent.VK_SPACE) {
-			// fire bullet on spacebar; immediate action (not a continuous state flag)
-			shootBullet(bulletImage);
+			// one shot per press (key repeat gives held fire), applied on the game thread
+			fireRequested = true;
 		}
 	}
 
@@ -759,8 +717,8 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 	// mouse listener methods for upgrade box interaction
 	@Override
 	public void mouseClicked(MouseEvent e) {
-		if (isGameInProgress && upgradeBox != null && upgradeBox.isClicked(e.getX(), e.getY())) {
-			upgradeBox.handleClick(e.getX(), e.getY(), this);
+		if (isGameInProgress) {
+			pendingClick.set(e.getPoint());
 		}
 	}
 
@@ -880,7 +838,7 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 			));
 			
 			// FIRE RATE UPGRADE: max level 5 (tap into rapid-fire at high levels)
-			// diminishing: 300→260→225→195→170→150ms (logarithmic scaling)
+			// diminishing: 500→435→378→329→286→249ms (13% off each level)
 			// each level is slightly less improvement than the last (balance)
 			upgrades.add(new Upgrade(
 				"FIRE RATE",
@@ -968,7 +926,7 @@ public class InvadersApplication extends JFrame implements Runnable, KeyListener
 
 		/**
 		 * check if click hits any upgrade button; returns which one if so
-		 * upgrades are displayed in a 2x2 grid layout
+		 * upgrades are displayed in a two-column grid
 		 */
 		void handleClick(int clickX, int clickY, InvadersApplication game) {
 			int buttonWidth = width / upgradesPerRow;
